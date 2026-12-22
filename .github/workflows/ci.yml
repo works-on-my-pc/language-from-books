@@ -1,0 +1,116 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BACKEND_URL: https://example.invalid
+      GOOGLE_WEB_CLIENT_ID: readiness-check.apps.googleusercontent.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+      - name: Check the Android production variant
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          android/gradlew -p android :app:testProductionDebugUnitTest :app:lintProductionRelease :app:bundleProductionRelease
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services: &test_services
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: books
+          POSTGRES_PASSWORD: books
+          POSTGRES_DB: books
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U books"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env: &test_database
+      TEST_DATABASE_URL: postgres://books:books@127.0.0.1:5432/books
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup_node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Run Rust tests while installing FFmpeg
+        run: |
+          (
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          ) > "$RUNNER_TEMP/ffmpeg-install.log" 2>&1 &
+          ffmpeg_install_pid=$!
+
+          rust_status=0
+          cargo test --locked || rust_status=$?
+
+          ffmpeg_status=0
+          wait "$ffmpeg_install_pid" || ffmpeg_status=$?
+          cat "$RUNNER_TEMP/ffmpeg-install.log"
+          test "$rust_status" -eq 0 && test "$ffmpeg_status" -eq 0
+      - run: npm test
+      - run: npm run test:db
+      - run: python3 -m unittest discover -s tests -p 'test_deploy.py' -v
+
+  reader-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services: *test_services
+    env: *test_database
+    steps:
+      - *checkout
+      - *setup_node
+      - run: npm ci
+      - run: npm run book:fixture
+      - run: npm run book:validate -- artifacts/narrivoy-fixture-v1.bookpack
+      - run: node --import tsx tests/acceptance.ts
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build isolated reader API image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: narrivoy-api:check
+          load: true
+          cache-from: type=gha,scope=reader-image
+          cache-to: type=gha,scope=reader-image,mode=max,ignore-error=true
+      - name: Validate the book package with the reader API image
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$PWD/artifacts/narrivoy-fixture-v1.bookpack,target=/book.bookpack,readonly" \
+            narrivoy-api:check inspect-package /book.bookpack
+      - name: Check access boundaries in the reader API image
+        run: |
+          docker run --rm --network host -e DATABASE_URL="$TEST_DATABASE_URL" narrivoy-api:check migrate
+          api=$(docker run -d --network host -e DATABASE_URL="$TEST_DATABASE_URL" -e HOST=127.0.0.1 -e PORT=3300 narrivoy-api:check)
+          trap 'docker logs "$api"; docker rm -f "$api" >/dev/null' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3300/health
+          curl -fsS http://127.0.0.1:3300/admin/ | grep -F '<title>Narrivoy back office</title>'
+          for path in /admin/api/books /admin/api/onboarding /admin/api/sales /me; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:3300$path")" = 401
+          done
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3300/admin/no-such-asset)" = 404
+          curl -fsS http://127.0.0.1:3300/privacy >/dev/null
+          curl -fsS http://127.0.0.1:3300/account-deletion >/dev/null
